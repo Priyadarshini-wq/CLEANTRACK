@@ -1,7 +1,7 @@
 
 import { useState } from 'react'
 
-const API = 'http://localhost:5000'
+const API = ' '
 
 function AdminLogin({ onLogin, onBack }) {
   const [username, setUsername] = useState('')

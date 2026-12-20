@@ -1,7 +1,7 @@
 
 import { useState } from 'react'
 
-const API = ' '
+const API = ''
 
 function AdminLogin({ onLogin, onBack }) {
   const [username, setUsername] = useState('')

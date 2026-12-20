@@ -177,6 +177,7 @@ def valid_image(file):
         return False
 
 
+
 def upload_image(file):
     file.stream.seek(0)
 
@@ -186,9 +187,11 @@ def upload_image(file):
         type="authenticated",
         public_id="cleantrack_" + uuid.uuid4().hex,
         overwrite=False,
+        format="jpg",
     )
 
     return result["public_id"]
+
 
 
 def delete_cloudinary_image(public_id):

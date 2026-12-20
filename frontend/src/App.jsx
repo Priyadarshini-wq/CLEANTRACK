@@ -133,7 +133,7 @@ console.log('GPS CAPTURE:', gpsCapture)
 
     try {
       const response = await fetch(
-        'http://localhost:5000/api/complaints',
+        '/api/complaints',
         {
           method: 'POST',
           body: formData

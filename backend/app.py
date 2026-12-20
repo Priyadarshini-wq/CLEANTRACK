@@ -1,120 +1,155 @@
 
-from flask import Flask, jsonify, request
-from flask_cors import CORS
-from werkzeug.utils import secure_filename
-import sqlite3
 import os
 import uuid
 import hmac
-from dotenv import load_dotenv
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from functools import wraps
+
+import cloudinary
+import cloudinary.uploader
+import cloudinary.utils
+import psycopg
+from psycopg.rows import dict_row
+
+from flask import Flask, jsonify, request, redirect
+from flask_cors import CORS
+from dotenv import load_dotenv
 from PIL import Image
+from werkzeug.utils import secure_filename
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 
-# Load private configuration from backend/.env
-load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
-app = Flask(__name__)
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 SECRET_KEY = os.getenv("CLEANTRACK_SECRET_KEY")
 ADMIN_USERNAME = os.getenv("CLEANTRACK_ADMIN_USERNAME")
 ADMIN_PASSWORD = os.getenv("CLEANTRACK_ADMIN_PASSWORD")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not SECRET_KEY or not ADMIN_USERNAME or not ADMIN_PASSWORD:
+CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME")
+CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY")
+CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET")
+
+required_variables = {
+    "CLEANTRACK_SECRET_KEY": SECRET_KEY,
+    "CLEANTRACK_ADMIN_USERNAME": ADMIN_USERNAME,
+    "CLEANTRACK_ADMIN_PASSWORD": ADMIN_PASSWORD,
+    "DATABASE_URL": DATABASE_URL,
+    "CLOUDINARY_CLOUD_NAME": CLOUDINARY_CLOUD_NAME,
+    "CLOUDINARY_API_KEY": CLOUDINARY_API_KEY,
+    "CLOUDINARY_API_SECRET": CLOUDINARY_API_SECRET,
+}
+
+missing_variables = [
+    name for name, value in required_variables.items() if not value
+]
+
+if missing_variables:
     raise RuntimeError(
-        "Missing required CleanTrack security settings in .env"
+        "Missing environment variables: " + ", ".join(missing_variables)
     )
 
-app.config["SECRET_KEY"] = SECRET_KEY
+app = Flask(__name__)
 
-token_serializer = URLSafeTimedSerializer(SECRET_KEY)
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
-
-# Verify administrator authentication token
-def admin_required(function):
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        auth_header = request.headers.get("Authorization", "")
-
-        if not auth_header.startswith("Bearer "):
-            return jsonify({"error": "Admin login required"}), 401
-
-        token = auth_header.split(" ", 1)[1]
-
-        try:
-            admin_data = token_serializer.loads(
-                token,
-                max_age=28800
-            )
-
-            if (
-                admin_data.get("role") != "admin"
-                or admin_data.get("username") != ADMIN_USERNAME
-            ):
-                return jsonify({"error": "Invalid admin token"}), 401
-
-        except (BadSignature, SignatureExpired):
-            return jsonify({"error": "Invalid or expired admin token"}), 401
-
-        return function(*args, **kwargs)
-
-    return wrapper
 CORS(
     app,
     resources={
-        r"/api/.*": {
+        r"/api/*": {
             "origins": [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174"
-],
-            "allow_headers": [
-                "Content-Type",
-                "Authorization"
-            ],
-            "methods": [
-                "GET",
-                "POST",
-                "PATCH",
-                "DELETE",
-                "OPTIONS"
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:5174",
+                "http://127.0.0.1:5174",
             ]
         },
-        r"/uploads/.*": {
-           "origins": [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174"
-],
-            "allow_headers": [
-                "Content-Type",
-                "Authorization"
-            ],
-            "methods": [
-                "GET",
-                "OPTIONS"
+        r"/uploads/*": {
+            "origins": [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:5174",
+                "http://127.0.0.1:5174",
             ]
-        }
-    }
+        },
+    },
 )
 
-# Database and upload settings
-DATABASE = "cleantrack.db"
-UPLOAD_FOLDER = "uploads"
+serializer = URLSafeTimedSerializer(SECRET_KEY)
 
-app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+cloudinary.config(
+    cloud_name=CLOUDINARY_CLOUD_NAME,
+    api_key=CLOUDINARY_API_KEY,
+    api_secret=CLOUDINARY_API_SECRET,
+    secure=True,
+)
 
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-# Validate uploaded image contents, not just filename extensions
+
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
+_db_initialized = False
+
+
+def get_db():
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+        connect_timeout=10,
+    )
+
+
+def init_db():
+    global _db_initialized
+
+    if _db_initialized:
+        return
+
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS complaints (
+                id BIGSERIAL PRIMARY KEY,
+                complaint_id TEXT UNIQUE NOT NULL,
+                location TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT NOT NULL,
+                photo TEXT NOT NULL,
+                status TEXT DEFAULT 'Pending',
+                created_at TEXT,
+                stamped_photo TEXT,
+                latitude DOUBLE PRECISION,
+                longitude DOUBLE PRECISION,
+                accuracy DOUBLE PRECISION,
+                address TEXT,
+                captured_at TEXT
+            )
+        """)
+
+    _db_initialized = True
+
+
+@app.before_request
+def ensure_database():
+    init_db()
+
+
+# --------------------------------------------------
+# IMAGE VALIDATION AND CLOUDINARY
+# --------------------------------------------------
+
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 
+
 def valid_image(file):
-    filename = secure_filename(file.filename or "")
+    if not file or not file.filename:
+        return False
+
+    filename = secure_filename(file.filename)
 
     if "." not in filename:
         return False
@@ -141,72 +176,83 @@ def valid_image(file):
         file.stream.seek(0)
         return False
 
-# Create database table
-def init_db():
-    conn = sqlite3.connect(DATABASE)
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS complaints (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            complaint_id TEXT UNIQUE,
-            location TEXT NOT NULL,
-            description TEXT NOT NULL,
-            category TEXT NOT NULL,
-            photo TEXT NOT NULL,
-            status TEXT DEFAULT 'Pending',
-            created_at TEXT
-        )
-    """)
+def upload_image(file):
+    file.stream.seek(0)
 
-    # Add GPS and geotagged photo columns to existing database
-    columns = [
-        row[1] for row in conn.execute(
-            "PRAGMA table_info(complaints)"
-        ).fetchall()
-    ]
+    result = cloudinary.uploader.upload(
+        file.stream,
+        resource_type="image",
+        type="authenticated",
+        public_id="cleantrack_" + uuid.uuid4().hex,
+        overwrite=False,
+    )
 
-    new_columns = {
-        "stamped_photo": "TEXT",
-        "latitude": "REAL",
-        "longitude": "REAL",
-        "accuracy": "REAL",
-        "address": "TEXT",
-        "captured_at": "TEXT"
-    }
+    return result["public_id"]
 
-    for column, data_type in new_columns.items():
-        if column not in columns:
-            conn.execute(
-                f"ALTER TABLE complaints ADD COLUMN {column} {data_type}"
+
+def delete_cloudinary_image(public_id):
+    if public_id:
+        try:
+            cloudinary.uploader.destroy(
+                public_id,
+                resource_type="image",
+                type="authenticated",
             )
+        except Exception as error:
+            app.logger.error("Cloudinary deletion failed: %s", error)
 
 
-    conn.commit()
-    conn.close()
+# --------------------------------------------------
+# ADMIN AUTHENTICATION
+# --------------------------------------------------
+
+def admin_required(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        auth_header = request.headers.get("Authorization", "")
+
+        if not auth_header.startswith("Bearer "):
+            return jsonify({"error": "Admin authentication required"}), 401
+
+        token = auth_header.split(" ", 1)[1]
+
+        try:
+            serializer.loads(token, max_age=28800)
+        except SignatureExpired:
+            return jsonify({"error": "Session expired. Please log in again."}), 401
+        except BadSignature:
+            return jsonify({"error": "Invalid admin token"}), 401
+
+        return func(*args, **kwargs)
+
+    return wrapper
 
 
-# Home route
+# --------------------------------------------------
+# BASIC ROUTES
+# --------------------------------------------------
+
 @app.route("/")
 def home():
-    return jsonify({
-        "message": "Welcome to CleanTrack Backend!",
-        "status": "Running successfully"
-    })
+    return "Welcome to CleanTrack Backend!"
 
 
-# Health check
 @app.route("/api/health")
 def health():
     return jsonify({
         "status": "success",
-        "message": "CleanTrack server is working!"
+        "message": "CleanTrack Backend is running"
     })
 
 
-# Submit complaint
+# --------------------------------------------------
+# CREATE COMPLAINT
+# --------------------------------------------------
 
 @app.route("/api/complaints", methods=["POST"])
-def submit_complaint():
+def create_complaint():
+
     location = request.form.get("location", "").strip()
     description = request.form.get("description", "").strip()
     category = request.form.get("category", "").strip()
@@ -214,285 +260,258 @@ def submit_complaint():
     photo = request.files.get("photo")
     stamped_photo = request.files.get("stamped_photo")
 
+    if not location or not description or not category:
+        return jsonify({"error": "Please fill in all required fields"}), 400
+
+    if not valid_image(photo) or not valid_image(stamped_photo):
+        return jsonify({"error": "Both valid image files are required"}), 400
+
     latitude = request.form.get("latitude")
     longitude = request.form.get("longitude")
     accuracy = request.form.get("accuracy")
-    address = request.form.get("address", "").strip()
-    captured_at = request.form.get("captured_at", "").strip()
-
-    if not all([location, description, category, photo,
-                stamped_photo, latitude, longitude,
-                accuracy, address, captured_at]):
-        return jsonify({
-            "error": "Please provide all complaint and GPS evidence details"
-        }), 400
+    address = request.form.get("address")
+    captured_at = request.form.get("captured_at")
 
     try:
-        latitude = float(latitude)
-        longitude = float(longitude)
-        accuracy = float(accuracy)
+        latitude = float(latitude) if latitude else None
+        longitude = float(longitude) if longitude else None
+        accuracy = float(accuracy) if accuracy else None
+    except ValueError:
+        return jsonify({"error": "Invalid GPS information"}), 400
 
-        if not (-90 <= latitude <= 90):
-            raise ValueError()
+    if latitude is not None and not -90 <= latitude <= 90:
+        return jsonify({"error": "Invalid latitude"}), 400
 
-        if not (-180 <= longitude <= 180):
-            raise ValueError()
-
-        if accuracy < 0:
-            raise ValueError()
-
-        # Ensure the supplied timestamp is a valid ISO date/time
-        datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
-
-    except (ValueError, TypeError):
-        return jsonify({
-            "error": "Invalid GPS coordinates, accuracy or capture time"
-        }), 400
-        # Validate both complaint photographs
-    if not valid_image(photo) or not valid_image(stamped_photo):
-        return jsonify({
-            "error": "Invalid image. Please upload a valid JPG, PNG or WEBP photo."
-        }), 400
-
-    
+    if longitude is not None and not -180 <= longitude <= 180:
+        return jsonify({"error": "Invalid longitude"}), 400
 
     complaint_id = "CT-" + uuid.uuid4().hex[:8].upper()
 
-    original_extension = secure_filename(photo.filename).rsplit(".", 1)[1].lower()
-    stamped_extension = secure_filename(stamped_photo.filename).rsplit(".", 1)[1].lower()
-
-    original_filename = f"{uuid.uuid4().hex}.{original_extension}"
-    stamped_filename = f"{uuid.uuid4().hex}.{stamped_extension}"
-
-    photo.save(os.path.join(UPLOAD_FOLDER, original_filename))
-    stamped_photo.save(os.path.join(UPLOAD_FOLDER, stamped_filename))
-
-    conn = sqlite3.connect(DATABASE)
+    uploaded_photo = None
+    uploaded_stamped_photo = None
 
     try:
-        conn.execute("""
-            INSERT INTO complaints (
-                complaint_id, location, description, category,
-                photo, status, created_at,
-                stamped_photo, latitude, longitude,
-                accuracy, address, captured_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            complaint_id,
-            location,
-            description,
-            category,
-            original_filename,
-            "Pending",
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            stamped_filename,
-            latitude,
-            longitude,
-            accuracy,
-            address,
-            captured_at
-        ))
+        uploaded_photo = upload_image(photo)
+        uploaded_stamped_photo = upload_image(stamped_photo)
 
-        conn.commit()
+        created_at = datetime.now(timezone.utc).isoformat()
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO complaints (
+                    complaint_id, location, description, category,
+                    photo, status, created_at, stamped_photo,
+                    latitude, longitude, accuracy, address, captured_at
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s
+                )
+                """,
+                (
+                    complaint_id,
+                    location,
+                    description,
+                    category,
+                    uploaded_photo,
+                    "Pending",
+                    created_at,
+                    uploaded_stamped_photo,
+                    latitude,
+                    longitude,
+                    accuracy,
+                    address,
+                    captured_at,
+                ),
+            )
+
+        return jsonify({
+            "message": "Complaint submitted successfully",
+            "complaint_id": complaint_id,
+            "status": "Pending",
+        }), 201
 
     except Exception:
-        conn.rollback()
-        raise
+        delete_cloudinary_image(uploaded_photo)
+        delete_cloudinary_image(uploaded_stamped_photo)
 
-    finally:
-        conn.close()
+        app.logger.exception("Complaint submission failed")
 
-    return jsonify({
-        "status": "success",
-        "message": "GPS complaint submitted successfully!",
-        "complaint_id": complaint_id
-    }), 201
-# Public complaint tracking — limited information only
+        return jsonify({
+            "error": "Unable to submit complaint. Please try again."
+        }), 500
+
+
+# --------------------------------------------------
+# PUBLIC COMPLAINT TRACKING
+# --------------------------------------------------
+
 @app.route("/api/complaints/track/<complaint_id>", methods=["GET"])
 def track_complaint(complaint_id):
 
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
+    with get_db() as conn:
+        complaint = conn.execute(
+            """
+            SELECT complaint_id, category, status, created_at
+            FROM complaints
+            WHERE complaint_id = %s
+            """,
+            (complaint_id,),
+        ).fetchone()
 
-    complaint = conn.execute("""
-        SELECT complaint_id, category, status, created_at
-        FROM complaints
-        WHERE complaint_id = ?
-    """, (complaint_id,)).fetchone()
+    if not complaint:
+        return jsonify({"error": "Complaint not found"}), 404
 
-    conn.close()
+    return jsonify(complaint)
 
-    if complaint is None:
-        return jsonify({
-            "error": "Complaint not found. Please check your Complaint ID."
-        }), 404
 
-    return jsonify(dict(complaint)), 200
+# --------------------------------------------------
+# ADMIN LOGIN
+# --------------------------------------------------
 
-# Admin Login
 @app.route("/api/admin/login", methods=["POST"])
 def admin_login():
+
     data = request.get_json(silent=True) or {}
 
-    username = data.get("username", "")
-    password = data.get("password", "")
+    username = str(data.get("username", ""))
+    password = str(data.get("password", ""))
 
-    if not isinstance(username, str) or not isinstance(password, str):
-        return jsonify({
-            "success": False,
-            "error": "Invalid username or password"
-        }), 401
+    valid_username = hmac.compare_digest(username, ADMIN_USERNAME)
+    valid_password = hmac.compare_digest(password, ADMIN_PASSWORD)
 
-    if (
-        hmac.compare_digest(username, ADMIN_USERNAME)
-        and hmac.compare_digest(password, ADMIN_PASSWORD)
-    ):
-        token = token_serializer.dumps({
-            "username": username,
-            "role": "admin"
-        })
+    if not valid_username or not valid_password:
+        return jsonify({"error": "Invalid username or password"}), 401
 
-        return jsonify({
-            "success": True,
-            "message": "Login successful",
-            "token": token
-        }), 200
+    token = serializer.dumps({"admin": ADMIN_USERNAME})
 
     return jsonify({
-        "success": False,
-        "error": "Invalid username or password"
-    }), 401
+        "message": "Login successful",
+        "token": token,
+    })
 
 
-# Get all complaints
+# --------------------------------------------------
+# ADMIN DASHBOARD
+# --------------------------------------------------
+
 @app.route("/api/complaints", methods=["GET"])
 @admin_required
 def get_complaints():
 
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
+    with get_db() as conn:
+        complaints = conn.execute(
+            "SELECT * FROM complaints ORDER BY id DESC"
+        ).fetchall()
 
-    complaints = conn.execute(
-        "SELECT * FROM complaints ORDER BY id DESC"
-    ).fetchall()
-
-    conn.close()
-
-    return jsonify([dict(row) for row in complaints])
+    return jsonify(complaints)
 
 
-# Update complaint status
+# --------------------------------------------------
+# UPDATE COMPLAINT STATUS
+# --------------------------------------------------
 
-# Update complaint status
 @app.route("/api/complaints/<int:complaint_id>", methods=["PATCH"])
 @admin_required
 def update_complaint(complaint_id):
 
     data = request.get_json(silent=True) or {}
-    new_status = data.get("status")
+    status = data.get("status")
 
-    allowed_statuses = [
-        "Pending",
-        "In Progress",
-        "Resolved"
-    ]
+    allowed_statuses = {"Pending", "In Progress", "Resolved"}
 
-    if new_status not in allowed_statuses:
-        return jsonify({
-            "error": "Invalid complaint status"
-        }), 400
+    if status not in allowed_statuses:
+        return jsonify({"error": "Invalid complaint status"}), 400
 
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
+    with get_db() as conn:
+        result = conn.execute(
+            """
+            UPDATE complaints
+            SET status = %s
+            WHERE id = %s
+            RETURNING id
+            """,
+            (status, complaint_id),
+        ).fetchone()
 
-    complaint = conn.execute(
-        "SELECT * FROM complaints WHERE id = ?",
-        (complaint_id,)
-    ).fetchone()
-
-    if complaint is None:
-        conn.close()
-        return jsonify({
-            "error": "Complaint not found"
-        }), 404
-
-    conn.execute(
-        "UPDATE complaints SET status = ? WHERE id = ?",
-        (new_status, complaint_id)
-    )
-
-    conn.commit()
-    conn.close()
+    if not result:
+        return jsonify({"error": "Complaint not found"}), 404
 
     return jsonify({
-        "status": "success",
-        "message": "Complaint status updated successfully!",
-        "complaint_id": complaint_id,
-        "new_status": new_status
-    }), 200
+        "message": "Complaint status updated successfully",
+        "status": status,
+    })
+
+
+# --------------------------------------------------
+# DELETE RESOLVED COMPLAINT
+# --------------------------------------------------
+
 @app.route("/api/complaints/<int:complaint_id>", methods=["DELETE"])
 @admin_required
 def delete_complaint(complaint_id):
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
 
-    cursor.execute(
-        "SELECT status, photo, stamped_photo FROM complaints WHERE id = ?",
-        (complaint_id,)
-    )
-    complaint = cursor.fetchone()
+    with get_db() as conn:
+        complaint = conn.execute(
+            """
+            SELECT id, status, photo, stamped_photo
+            FROM complaints
+            WHERE id = %s
+            """,
+            (complaint_id,),
+        ).fetchone()
 
-    if complaint is None:
-        conn.close()
-        return jsonify({"error": "Complaint not found"}), 404
+        if not complaint:
+            return jsonify({"error": "Complaint not found"}), 404
 
-    if complaint["status"] != "Resolved":
-        conn.close()
-        return jsonify({
-            "error": "Only resolved complaints can be deleted"
-        }), 403
+        if complaint["status"] != "Resolved":
+            return jsonify({
+                "error": "Only resolved complaints can be deleted"
+            }), 400
 
-    photos = [complaint["photo"], complaint["stamped_photo"]]
+        conn.execute(
+            "DELETE FROM complaints WHERE id = %s",
+            (complaint_id,),
+        )
 
-    cursor.execute(
-        "DELETE FROM complaints WHERE id = ?",
-        (complaint_id,)
-    )
+    delete_cloudinary_image(complaint["photo"])
+    delete_cloudinary_image(complaint["stamped_photo"])
 
-    conn.commit()
-    conn.close()
-
-    for photo in photos:
-        if photo:
-            photo_path = os.path.join(app.config["UPLOAD_FOLDER"], photo)
-            if os.path.isfile(photo_path):
-                os.remove(photo_path)
-
-    return jsonify({"message": "Resolved complaint deleted successfully"})
+    return jsonify({"message": "Complaint deleted successfully"})
 
 
-# Serve complaint photographs to authenticated administrators only
-@app.route("/uploads/<filename>")
+# --------------------------------------------------
+# SECURE PHOTO ACCESS
+# --------------------------------------------------
+
+@app.route("/uploads/<path:public_id>", methods=["GET"])
 @admin_required
-def uploaded_file(filename):
-    from flask import send_from_directory, abort
+def get_uploaded_image(public_id):
 
-    safe_filename = secure_filename(filename)
+    try:
+        download_url = cloudinary.utils.private_download_url(
+            public_id,
+            "jpg",
+            resource_type="image",
+            type="authenticated",
+            expires_at=int(
+                (datetime.now(timezone.utc) + timedelta(minutes=5)).timestamp()
+            ),
+            attachment=False,
+        )
 
-    if not safe_filename or safe_filename != filename:
-        abort(404)
+        return redirect(download_url)
 
-    return send_from_directory(
-        app.config["UPLOAD_FOLDER"],
-        safe_filename
-    )
+    except Exception:
+        app.logger.exception("Image retrieval failed")
+        return jsonify({"error": "Unable to retrieve image"}), 404
+
+
+# --------------------------------------------------
+# LOCAL DEVELOPMENT
+# --------------------------------------------------
+
 if __name__ == "__main__":
     init_db()
-
-    app.run(
-        host="0.0.0.0",
-        port=5000,
-        debug=False
-    )
+    app.run(host="0.0.0.0", port=5000, debug=False)

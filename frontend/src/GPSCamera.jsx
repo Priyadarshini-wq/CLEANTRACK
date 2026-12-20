@@ -1,7 +1,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 
-const API = 'http://localhost:5000'
+const API = ''
 
 const GPS_TARGET_ACCURACY = 100
 const GPS_WAIT_LIMIT = 20000

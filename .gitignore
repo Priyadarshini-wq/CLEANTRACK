@@ -1,0 +1,13 @@
+.env
+**/.env
+*.db
+__pycache__/
+*.pyc
+.venv/
+.venv-ai/
+**/node_modules/
+**/dist/
+**/uploads/*
+**/ai_results/
+**/cleantrack_dataset/
+**/yolov5/

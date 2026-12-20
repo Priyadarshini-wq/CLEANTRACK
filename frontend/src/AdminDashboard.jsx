@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import './AdminDashboard.css'
 import ComplaintMap from './ComplaintMap'
 
-const API = 'http://localhost:5000'
+const API = ''
 const PAGE_SIZE = 4
 function AuthenticatedPhoto({ filename, alt, className, label, preview = true }) {
   const [imageUrl, setImageUrl] = useState('')
